@@ -12,7 +12,8 @@ oven mitts white with flour, could not be prouder. Steam curls, sparkles,
 flour footprints and a tipped flour sack complete the moment.
 
 The picture is painted entirely in code: `main.py` draws the scene with
-Pillow at 3x size and downscales it to a square 1024×1024 PNG. Fixed
+a small standard-library rasterizer at 2x size and downscales it to a
+square 1024×1024 PNG — no third-party packages needed. Fixed
 coordinates, fixed palette, no fonts, no randomness, no external assets —
 the same bytes every run.
 

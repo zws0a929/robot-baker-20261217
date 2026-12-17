@@ -8,20 +8,22 @@ left, a thin droopy tail sagging down on the right -- and the robot could
 not be prouder. Steam curls, sparkles, flour footprints and a tipped flour
 sack sell the moment.
 
-The picture is painted programmatically with Pillow at 3x size and
-downscaled to a square 1024x1024 PNG written to /output/entry.png.
+The picture is painted programmatically at 2x size and downscaled to a
+square 1024x1024 PNG written to /output/entry.png. The rasterizer and
+PNG encoder below use only the Python standard library, so the program
+runs in a bare python3.13 image with no third-party packages.
 Everything is deterministic: fixed coordinates, fixed palette, no fonts,
 no randomness, no external assets.
 """
 
 import math
 import os
+import struct
 import sys
-
-from PIL import Image, ImageDraw, ImageFilter
+import zlib
 
 SIZE = 1024          # final picture is SIZE x SIZE
-SS = 3               # supersampling factor for smooth storybook edges
+SS = 2               # supersampling factor for smooth storybook edges
 W = SIZE * SS        # working canvas edge
 
 # ---------------------------------------------------------------- palette
@@ -57,19 +59,6 @@ STEAM = (255, 255, 255)
 SACK = (238, 214, 170)
 SACK_DK = (205, 176, 126)
 STEEL = (150, 176, 178)
-
-
-def s(v):
-    """Scale a 1024-space coordinate to the supersampled canvas."""
-    return v * SS
-
-
-def pts(seq):
-    return [(s(x), s(y)) for x, y in seq]
-
-
-def box(x0, y0, x1, y1):
-    return [s(x0), s(y0), s(x1), s(y1)]
 
 
 def lerp(a, b, t):
@@ -117,60 +106,247 @@ def blob_points(cx, cy, rx, ry, wobbles):
     return out
 
 
-class Painter:
-    """Thin wrapper: draw in 1024-space on the supersampled canvas."""
+class Canvas:
+    """A tiny RGBA rasterizer: spans, polygons, ellipses, thick lines.
 
-    def __init__(self, img):
-        self.img = img
-        self.d = ImageDraw.Draw(img, "RGBA")
+    Only what this picture needs, in pure standard-library Python, so
+    the entry runs in the grader's bare python3.13 image (which has no
+    Pillow). Coordinates here are canvas pixels; Painter scales the
+    1024-space drawing coordinates onto the canvas.
+    """
+
+    def __init__(self, w, h, bg=(0, 0, 0, 0)):
+        self.w = w
+        self.h = h
+        self.px = bytearray(bytes(bg) * (w * h))
+
+    def span(self, y, x0, x1, color):
+        """Blend one horizontal run of pixels (x0..x1 inclusive)."""
+        if y < 0 or y >= self.h:
+            return
+        x0 = max(0, int(math.ceil(x0)))
+        x1 = min(self.w - 1, int(math.floor(x1)))
+        if x1 < x0:
+            return
+        r, g, b = color[0], color[1], color[2]
+        a = color[3] if len(color) > 3 else 255
+        base = (y * self.w + x0) * 4
+        n = x1 - x0 + 1
+        if a >= 255:
+            self.px[base:base + 4 * n] = bytes((r, g, b, 255)) * n
+            return
+        if a <= 0:
+            return
+        ia = 255 - a
+        px = self.px
+        for i in range(base, base + 4 * n, 4):
+            px[i] = (r * a + px[i] * ia) // 255
+            px[i + 1] = (g * a + px[i + 1] * ia) // 255
+            px[i + 2] = (b * a + px[i + 2] * ia) // 255
+            px[i + 3] = a + px[i + 3] * ia // 255
+
+    def fill_polygon(self, points, color):
+        """Even-odd scanline polygon fill."""
+        ys = [p[1] for p in points]
+        y_lo = max(0, int(math.floor(min(ys))))
+        y_hi = min(self.h - 1, int(math.ceil(max(ys))))
+        edges = list(zip(points, points[1:] + points[:1]))
+        for y in range(y_lo, y_hi + 1):
+            yc = y + 0.5
+            nodes = []
+            for (ax, ay), (bx, by) in edges:
+                if (ay <= yc < by) or (by <= yc < ay):
+                    nodes.append(ax + (yc - ay) * (bx - ax) / (by - ay))
+            nodes.sort()
+            for i in range(0, len(nodes) - 1, 2):
+                self.span(y, nodes[i], nodes[i + 1], color)
+
+    def fill_ellipse(self, x0, y0, x1, y1, color):
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = max(0.5, (x1 - x0) / 2), max(0.5, (y1 - y0) / 2)
+        for y in range(max(0, int(math.floor(y0))),
+                       min(self.h - 1, int(math.ceil(y1))) + 1):
+            t = (y + 0.5 - cy) / ry
+            if abs(t) >= 1:
+                continue
+            dx = rx * math.sqrt(1 - t * t)
+            self.span(y, cx - dx, cx + dx, color)
+
+    def disc(self, cx, cy, r, color):
+        self.fill_ellipse(cx - r, cy - r, cx + r, cy + r, color)
+
+    def thick_line(self, points, width, color):
+        """A polyline with round joints and caps, stamped with discs."""
+        r = max(0.6, width / 2)
+        step = max(1.0, r * 0.7)
+        for (ax, ay), (bx, by) in zip(points, points[1:]):
+            dist = math.hypot(bx - ax, by - ay)
+            n = max(1, int(dist / step))
+            for i in range(n + 1):
+                t = i / n
+                self.disc(ax + (bx - ax) * t, ay + (by - ay) * t, r, color)
+
+    def fill_rrect(self, x0, y0, x1, y1, rad, color):
+        rad = max(0.0, min(rad, (x1 - x0) / 2, (y1 - y0) / 2))
+        for y in range(max(0, int(math.floor(y0))),
+                       min(self.h - 1, int(math.ceil(y1))) + 1):
+            yc = y + 0.5
+            inset = 0.0
+            # distance into the corner band, top or bottom
+            band = max(y0 + rad - yc, yc - (y1 - rad), 0.0)
+            if band > 0:
+                inset = rad - math.sqrt(max(0.0, rad * rad - band * band))
+            self.span(y, x0 + inset, x1 - inset, color)
+
+    def box_blur(self, radius):
+        """Separable box blur over RGBA, in place (soft layers only)."""
+        if radius < 1:
+            return
+        w, h, px = self.w, self.h, self.px
+        for _ in range(2):
+            src = bytes(px)
+            for y in range(h):                      # horizontal pass
+                row = y * w * 4
+                for c in range(4):
+                    acc = 0
+                    for x in range(-radius, radius + 1):
+                        acc += src[row + min(w - 1, max(0, x)) * 4 + c]
+                    for x in range(w):
+                        px[row + x * 4 + c] = acc // (2 * radius + 1)
+                        xa = max(0, x - radius)
+                        xb = min(w - 1, x + radius + 1)
+                        acc += src[row + xb * 4 + c] - src[row + xa * 4 + c]
+            src = bytes(px)
+            for x in range(w):                      # vertical pass
+                col = x * 4
+                for c in range(4):
+                    acc = 0
+                    for y in range(-radius, radius + 1):
+                        acc += src[min(h - 1, max(0, y)) * w * 4 + col + c]
+                    for y in range(h):
+                        px[y * w * 4 + col + c] = acc // (2 * radius + 1)
+                        ya = max(0, y - radius)
+                        yb = min(h - 1, y + radius + 1)
+                        acc += (src[yb * w * 4 + col + c]
+                                - src[ya * w * 4 + col + c])
+
+
+class Painter:
+    """Draw in 1024-space on a Canvas of any size (scale = w / SIZE)."""
+
+    def __init__(self, canvas):
+        self.cv = canvas
+        self.k = canvas.w / SIZE
+
+    def _p(self, points):
+        k = self.k
+        return [(x * k, y * k) for x, y in points]
 
     def poly(self, points, fill, outline=INK, width=7):
-        p = pts(points)
-        self.d.polygon(p, fill=fill)
+        p = self._p(points)
+        if fill is not None:
+            self.cv.fill_polygon(p, fill)
         if outline and width:
-            self.d.line(p + [p[0]], fill=outline, width=s(width),
-                        joint="curve")
+            self.cv.thick_line(p + [p[0]], width * self.k, outline)
 
     def smooth(self, points, fill, outline=INK, width=7, samples=14):
         self.poly(catmull_rom(points, True, samples), fill, outline, width)
 
     def ellipse(self, x0, y0, x1, y1, fill, outline=INK, width=7):
-        self.d.ellipse(box(x0, y0, x1, y1), fill=fill,
-                       outline=outline, width=s(width) if outline else 1)
-        # fill=None leaves the interior untouched (a true ring)
+        k = self.k
+        if fill is None:                            # a true ring
+            cx, cy = (x0 + x1) / 2 * k, (y0 + y1) / 2 * k
+            rx, ry = (x1 - x0) / 2 * k, (y1 - y0) / 2 * k
+            ring = [(cx + rx * math.cos(a), cy + ry * math.sin(a))
+                    for a in (i * math.pi / 90 for i in range(181))]
+            self.cv.thick_line(ring, width * k, outline)
+            return
+        if outline and width:
+            self.cv.fill_ellipse(x0 * k, y0 * k, x1 * k, y1 * k, outline)
+            w = width * k
+            self.cv.fill_ellipse(x0 * k + w, y0 * k + w,
+                                 x1 * k - w, y1 * k - w, fill)
+        else:
+            self.cv.fill_ellipse(x0 * k, y0 * k, x1 * k, y1 * k, fill)
 
     def circle(self, cx, cy, r, fill, outline=INK, width=7):
         self.ellipse(cx - r, cy - r, cx + r, cy + r, fill, outline, width)
 
     def rrect(self, x0, y0, x1, y1, r, fill, outline=INK, width=7):
-        self.d.rounded_rectangle(box(x0, y0, x1, y1), radius=s(r),
-                                 fill=fill, outline=outline,
-                                 width=s(width) if outline else 1)
+        k = self.k
+        if fill is None:                            # outline only
+            path = []
+            for cx, cy, a0 in ((x1 - r, y0 + r, -90), (x1 - r, y1 - r, 0),
+                               (x0 + r, y1 - r, 90), (x0 + r, y0 + r, 180)):
+                for i in range(13):
+                    a = math.radians(a0 + i * 7.5)
+                    path.append(((cx + r * math.cos(a)) * k,
+                                 (cy + r * math.sin(a)) * k))
+            self.cv.thick_line(path + [path[0]], width * k, outline)
+            return
+        if outline and width:
+            self.cv.fill_rrect(x0 * k, y0 * k, x1 * k, y1 * k, r * k, outline)
+            w = width * k
+            self.cv.fill_rrect(x0 * k + w, y0 * k + w, x1 * k - w,
+                               y1 * k - w, max(0.0, r * k - w), fill)
+        else:
+            self.cv.fill_rrect(x0 * k, y0 * k, x1 * k, y1 * k, r * k, fill)
 
     def line(self, points, fill, width=7, smooth=False):
         p = catmull_rom(points, False, 16) if smooth else points
-        q = pts(p)
-        self.d.line(q, fill=fill, width=s(width), joint="curve")
-        # round caps: PIL lines are square-ended, so dot both ends
-        for x, y in (q[0], q[-1]):
-            r = s(width) / 2
-            self.d.ellipse([x - r, y - r, x + r, y + r], fill=fill)
+        self.cv.thick_line(self._p(p), width * self.k, fill)
 
     def arc(self, x0, y0, x1, y1, start, end, fill, width=7):
-        self.d.arc(box(x0, y0, x1, y1), start, end, fill=fill,
-                   width=s(width))
+        k = self.k
+        cx, cy = (x0 + x1) / 2 * k, (y0 + y1) / 2 * k
+        rx, ry = (x1 - x0) / 2 * k, (y1 - y0) / 2 * k
+        sweep = end - start
+        n = max(8, int(abs(sweep) / 3))
+        path = []
+        for i in range(n + 1):
+            a = math.radians(start + sweep * i / n)
+            path.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        self.cv.thick_line(path, width * k, fill)
 
     def pieslice(self, x0, y0, x1, y1, start, end, fill,
                  outline=INK, width=6):
-        self.d.pieslice(box(x0, y0, x1, y1), start, end, fill=fill,
-                        outline=outline, width=s(width) if outline else 1)
+        k = self.k
+        cx, cy = (x0 + x1) / 2 * k, (y0 + y1) / 2 * k
+        rx, ry = (x1 - x0) / 2 * k, (y1 - y0) / 2 * k
+        sweep = end - start
+        n = max(8, int(abs(sweep) / 3))
+        rim = []
+        for i in range(n + 1):
+            a = math.radians(start + sweep * i / n)
+            rim.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        if fill is not None:
+            self.cv.fill_polygon([(cx, cy)] + rim, fill)
+        if outline and width:
+            self.cv.thick_line([(cx, cy)] + rim + [(cx, cy)],
+                               width * k, outline)
 
 
 def soft_layer(base, draw_fn, blur):
-    """Paint on a transparent layer, blur it, composite over base."""
-    layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    """Paint on a half-size transparent layer, blur, composite over base.
+
+    Half size is plenty for a soft shadow or light beam, and keeps the
+    pure-Python blur fast; each layer pixel stamps a block on the base.
+    """
+    layer = Canvas(SIZE // 2, SIZE // 2)
     draw_fn(Painter(layer))
-    base.alpha_composite(layer.filter(ImageFilter.GaussianBlur(s(blur))))
+    layer.box_blur(max(1, int(blur / 4)))
+    block = base.w // layer.w
+    px = layer.px
+    for y in range(layer.h):
+        row = y * layer.w * 4
+        for x in range(layer.w):
+            i = row + x * 4
+            a = px[i + 3]
+            if a:
+                color = (px[i], px[i + 1], px[i + 2], a)
+                for dy in range(block):
+                    base.span(y * block + dy, x * block,
+                              x * block + block - 1, color)
 
 
 # ------------------------------------------------------------------- room
@@ -179,7 +355,7 @@ def paint_room(img):
     # warm vertical wall gradient, one strip at a time
     for y in range(SIZE):
         c = lerp(WALL_TOP, WALL_BOT, y / SIZE)
-        p.d.line([(0, s(y)), (s(SIZE), s(y))], fill=c, width=s(1) + 1)
+        p.rrect(0, y, SIZE, y + 1, 0, c, outline=None)
     # sage tile band behind the counter
     p.rrect(-10, 618, 1034, 792, 4, TILE, outline=None)
     for x in range(0, SIZE + 1, 86):
@@ -581,7 +757,8 @@ def paint_air(img):
 
 
 def render():
-    img = Image.new("RGBA", (W, W), WALL_TOP + (255,))
+    """Paint at SSx, then box-downscale to SIZE x SIZE RGB rows."""
+    img = Canvas(W, W, WALL_TOP + (255,))
     paint_room(img)
     paint_counter(img)
     paint_props_back(img)
@@ -592,21 +769,54 @@ def render():
     paint_chef_hat(img)
     paint_hands(img)
     paint_air(img)
-    return img.convert("RGB").resize((SIZE, SIZE), Image.LANCZOS)
+    px, rows = img.px, []
+    for y in range(SIZE):
+        row = bytearray(SIZE * 3)
+        top = (2 * y) * W * 4
+        bot = top + W * 4
+        for x in range(SIZE):
+            i = top + 8 * x
+            j = bot + 8 * x
+            o = 3 * x
+            row[o] = (px[i] + px[i + 4] + px[j] + px[j + 4] + 2) // 4
+            row[o + 1] = (px[i + 1] + px[i + 5] + px[j + 1] + px[j + 5] + 2) // 4
+            row[o + 2] = (px[i + 2] + px[i + 6] + px[j + 2] + px[j + 6] + 2) // 4
+        rows.append(bytes(row))
+    return rows
+
+
+def write_png(path, rows):
+    """Write RGB rows as a PNG with a Sub filter, stdlib only."""
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    raw = bytearray()
+    for row in rows:
+        raw.append(1)                       # filter: Sub
+        raw.extend(bytes((row[i] - (row[i - 3] if i >= 3 else 0)) & 0xFF
+                         for i in range(len(row))))
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", SIZE, SIZE, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as fh:
+        fh.write(png)
+    return len(png)
 
 
 def main(argv):
     out = argv[1] if len(argv) > 1 else "/output/entry.png"
-    picture = render()
-    assert picture.size == (SIZE, SIZE)
+    rows = render()
+    assert len(rows) == SIZE and all(len(r) == SIZE * 3 for r in rows)
     folder = os.path.dirname(os.path.abspath(out))
     os.makedirs(folder, exist_ok=True)
-    picture.save(out, format="PNG", optimize=True)
+    size = write_png(out, rows)
     # verify the gate's terms before declaring victory
-    with Image.open(out) as check:
-        assert check.size == (SIZE, SIZE), check.size
-        assert check.format == "PNG", check.format
-    size = os.path.getsize(out)
+    with open(out, "rb") as fh:
+        head = fh.read(24)
+    assert head[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
+    assert struct.unpack(">II", head[16:24]) == (SIZE, SIZE), head[16:24]
     assert size <= 1024 * 1024, f"entry.png is {size} bytes, over 1 MiB"
     print(f"wrote {out}: {SIZE}x{SIZE} PNG, {size} bytes")
     return 0
